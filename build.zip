@@ -1,0 +1,388 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write project files
+        run: |
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'CV_EOF'
+          plugins{id("com.android.application");id("org.jetbrains.kotlin.android")}
+          android{namespace="com.chessvision";compileSdk=34
+          defaultConfig{applicationId="com.chessvision";minSdk=26;targetSdk=34;versionCode=1;versionName="1.0";ndk{abiFilters+=listOf("arm64-v8a")}}
+          packaging{jniLibs{useLegacyPackaging=true}}
+          compileOptions{sourceCompatibility=JavaVersion.VERSION_17;targetCompatibility=JavaVersion.VERSION_17}
+          kotlinOptions{jvmTarget="17"}}
+          dependencies{implementation("com.github.bhlangonijr:chesslib:1.3.4");implementation("androidx.activity:activity-ktx:1.9.0")}
+          CV_EOF
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'CV_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+          <application android:label="ChessVision" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+          <activity android:name=".MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>
+          <service android:name=".OverlayService"/></application></manifest>
+          CV_EOF
+          mkdir -p $(dirname app/src/main/java/com/chessvision/BoardView.kt)
+          cat > app/src/main/java/com/chessvision/BoardView.kt <<'CV_EOF'
+          package com.chessvision
+          import android.content.Context
+          import android.graphics.*
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.*
+
+          class BoardView(c: Context) : View(c) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              var onSquare: ((Int) -> Unit)? = null
+              private val colors = intArrayOf(0xFF2ECC40.toInt(), 0xFFFFDC00.toInt(), 0xFF3D9EFF.toInt())
+              private val glyph = mapOf('k' to "♚", 'q' to "♛", 'r' to "♜", 'b' to "♝", 'n' to "♞", 'p' to "♟")
+              private val ls: () -> Unit = { invalidate() }
+              override fun onAttachedToWindow() { super.onAttachedToWindow(); Session.listeners.add(ls) }
+              override fun onDetachedFromWindow() { super.onDetachedFromWindow(); Session.listeners.remove(ls) }
+              override fun onMeasure(w: Int, h: Int) { val s = MeasureSpec.getSize(w); setMeasuredDimension(s, s) }
+
+              private fun pt(sq: Int): PointF { var r = sq / 8; var c = sq % 8; if (Session.flipped) { r = 7 - r; c = 7 - c }; val s = width / 8f; return PointF((c + .5f) * s, (r + .5f) * s) }
+              private fun uci(u: String) = (7 - (u[1] - '1')) * 8 + (u[0] - 'a')
+
+              override fun onDraw(cv: Canvas) {
+                  val s = width / 8f
+                  for (r in 0 until 8) for (c in 0 until 8) { p.color = if ((r + c) % 2 == 0) 0xFFEEEED2.toInt() else 0xFF769656.toInt(); cv.drawRect(c * s, r * s, (c + 1) * s, (r + 1) * s, p) }
+                  Session.bmp?.let { p.color = Color.WHITE; p.alpha = 120; cv.drawBitmap(it, null, RectF(0f, 0f, width.toFloat(), width.toFloat()), p); p.alpha = 255 }
+                  p.textSize = s * .8f; p.textAlign = Paint.Align.CENTER
+                  for (sq in 0 until 64) { val ch = Session.cells[sq]; if (ch == '.') continue; val q = pt(sq); val g = glyph[ch.lowercaseChar()]!!; val y = q.y + s * .28f
+                      p.style = Paint.Style.STROKE; p.strokeWidth = s * .05f; p.color = if (ch.isUpperCase()) Color.BLACK else Color.WHITE; cv.drawText(g, q.x, y, p)
+                      p.style = Paint.Style.FILL; p.color = if (ch.isUpperCase()) Color.WHITE else Color.BLACK; cv.drawText(g, q.x, y, p) }
+                  p.style = Paint.Style.FILL
+                  val ln = Session.lines
+                  if (Session.showPv in ln.indices) {   // full variation: numbered arrows for the plies
+                      val l = ln[Session.showPv]
+                      l.pv.take(6).forEachIndexed { i, u -> arrow(cv, uci(u), uci(u.substring(2)), colors[Session.showPv], 230 - i * 28, s) }
+                  } else ln.take(3).forEachIndexed { i, l -> l.pv.firstOrNull()?.let { arrow(cv, uci(it), uci(it.substring(2)), colors[i], 215, s) } }
+              }
+              private fun arrow(cv: Canvas, a: Int, b: Int, col: Int, alpha: Int, s: Float) {
+                  val f = pt(a); val t = pt(b); val ang = atan2(t.y - f.y, t.x - f.x); val hl = s * .38f
+                  p.color = col; p.alpha = alpha; p.strokeWidth = s * .16f; p.strokeCap = Paint.Cap.ROUND; p.style = Paint.Style.STROKE
+                  cv.drawLine(f.x, f.y, t.x - cos(ang) * hl * .6f, t.y - sin(ang) * hl * .6f, p)
+                  p.style = Paint.Style.FILL
+                  val path = Path().apply { moveTo(t.x, t.y); lineTo(t.x - hl * cos(ang - .45f), t.y - hl * sin(ang - .45f)); lineTo(t.x - hl * cos(ang + .45f), t.y - hl * sin(ang + .45f)); close() }
+                  cv.drawPath(path, p); p.alpha = 255
+              }
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (e.action == MotionEvent.ACTION_UP && onSquare != null) {
+                      var c = (e.x / (width / 8f)).toInt().coerceIn(0, 7); var r = (e.y / (width / 8f)).toInt().coerceIn(0, 7)
+                      if (Session.flipped) { c = 7 - c; r = 7 - r }; onSquare!!(r * 8 + c) }
+                  return true
+              }
+          }
+
+          class EvalBar(c: Context) : View(c) {
+              private val p = Paint()
+              private val ls: () -> Unit = { invalidate() }
+              override fun onAttachedToWindow() { super.onAttachedToWindow(); Session.listeners.add(ls) }
+              override fun onDetachedFromWindow() { super.onDetachedFromWindow(); Session.listeners.remove(ls) }
+              override fun onDraw(cv: Canvas) {
+                  val l = Session.lines.firstOrNull()
+                  val w = when { l == null -> .5f; l.mate != null -> if (l.mate > 0) 1f else 0f; else -> (1 / (1 + exp(-(l.cp ?: 0) / 400.0))).toFloat() }
+                  p.color = 0xFF222222.toInt(); cv.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+                  p.color = Color.WHITE
+                  val top = if (Session.flipped) 0f else height * (1 - w)
+                  cv.drawRect(0f, top, width.toFloat(), if (Session.flipped) height * w else height.toFloat(), p)
+              }
+          }
+          CV_EOF
+          mkdir -p $(dirname app/src/main/java/com/chessvision/Engine.kt)
+          cat > app/src/main/java/com/chessvision/Engine.kt <<'CV_EOF'
+          package com.chessvision
+          import android.content.Context
+          import java.io.File
+          import kotlin.concurrent.thread
+
+          /** Talks UCI to a Stockfish binary shipped as jniLibs/arm64-v8a/libstockfish.so */
+          class Engine(ctx: Context) {
+              data class Line(val rank: Int, val depth: Int, val cp: Int?, val mate: Int?, val pv: List<String>)
+              private val proc = ProcessBuilder(File(ctx.applicationInfo.nativeLibraryDir, "libstockfish.so").path).redirectErrorStream(true).start()
+              private val out = proc.outputStream.bufferedWriter()
+              private var searching = false
+              private var pending: Triple<String, Int, (List<Line>) -> Unit>? = null
+              private var cb: ((List<Line>) -> Unit)? = null
+              private var black = false
+              private val cur = sortedMapOf<Int, Line>()
+              init {
+                  send("uci"); send("setoption name MultiPV value 3"); send("setoption name Threads value 2"); send("isready")
+                  thread(isDaemon = true) { proc.inputStream.bufferedReader().forEachLine { handle(it) } }
+              }
+              @Synchronized private fun send(s: String) { out.write(s + "\n"); out.flush() }
+              @Synchronized fun analyze(fen: String, depth: Int, onUpdate: (List<Line>) -> Unit) {
+                  pending = Triple(fen, depth, onUpdate)
+                  if (searching) send("stop") else startPending()
+              }
+              private fun startPending() {
+                  val p = pending ?: return; pending = null
+                  cb = p.third; black = p.first.split(" ")[1] == "b"; cur.clear(); searching = true
+                  send("position fen ${p.first}"); send("go depth ${p.second}")
+              }
+              @Synchronized private fun handle(l: String) {
+                  if (l.startsWith("bestmove")) { searching = false; if (pending != null) startPending(); return }
+                  if (!l.startsWith("info") || " multipv " !in l || " score " !in l) return
+                  val t = l.split(" "); val i = t.indexOf("pv"); if (i < 0) return
+                  fun after(k: String) = t.indexOf(k).let { if (it < 0) null else t.getOrNull(it + 1) }
+                  val sg = if (black) -1 else 1; val sc = t.indexOf("score")
+                  val v = t[sc + 2].toInt() * sg
+                  val k = after("multipv")!!.toInt()
+                  cur[k] = Line(k, after("depth")!!.toInt(), if (t[sc + 1] == "cp") v else null, if (t[sc + 1] == "mate") v else null, t.subList(i + 1, t.size))
+                  cb?.invoke(cur.values.toList())
+              }
+          }
+          CV_EOF
+          mkdir -p $(dirname app/src/main/java/com/chessvision/MainActivity.kt)
+          cat > app/src/main/java/com/chessvision/MainActivity.kt <<'CV_EOF'
+          package com.chessvision
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.*
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.ViewGroup.LayoutParams.*
+          import android.widget.*
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+
+          class MainActivity : ComponentActivity() {
+              private var calibrating = false
+              private lateinit var info: TextView
+              private val pick = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                  uri ?: return@registerForActivityResult
+                  val raw = contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it) }
+                  val s = minOf(raw.width, raw.height)
+                  val sq = Bitmap.createBitmap(raw, (raw.width - s) / 2, (raw.height - s) / 2, s, s)  // centre square: crop to the board first!
+                  Session.bmp = sq
+                  if (calibrating) { Recognizer.learn(this, sq, Session.flipped); calibrating = false; Toast.makeText(this, "Calibrated ✔ — now import a position", Toast.LENGTH_LONG).show() }
+                  else if (Recognizer.templates.isEmpty()) Toast.makeText(this, "Calibrate first (screenshot of the starting position)", Toast.LENGTH_LONG).show()
+                  else { Session.cells = Recognizer.recognize(sq, Session.flipped); Session.lines = emptyList(); Session.showPv = -1; Session.changed(); Session.analyze(this) }
+                  Session.changed()
+              }
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b); Recognizer.load(this)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 48, 24, 24) }
+                  val row = LinearLayout(this)
+                  val bar = EvalBar(this); row.addView(bar, LinearLayout.LayoutParams(40, MATCH_PARENT))
+                  val board = BoardView(this).apply { onSquare = { sq -> fix(sq) } }
+                  row.addView(board, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                  root.addView(row)
+                  info = TextView(this).apply { textSize = 14f; typeface = Typeface.MONOSPACE; setPadding(0, 16, 0, 16)
+                      setOnClickListener { Session.showPv = if (Session.showPv >= 2) -1 else Session.showPv + 1; Session.changed() } }
+                  Session.listeners.add { info.text = Session.report() + "\n\n(tap here to cycle full variations)" }
+                  info.text = Session.report()
+                  root.addView(ScrollView(this).apply { addView(info) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+                  fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; textSize = 11f; setOnClickListener { f() } }.also { it.layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
+                  val r1 = LinearLayout(this); val r2 = LinearLayout(this)
+                  r1.addView(btn("Calibrate") { calibrating = true; pick.launch("image/*") })
+                  r1.addView(btn("Import") { calibrating = false; pick.launch("image/*") })
+                  r1.addView(btn("Analyze") { Session.analyze(this) })
+                  r2.addView(btn("Flip view") { Session.flipped = !Session.flipped; Session.changed() })
+                  r2.addView(btn("Side: W/B") { Session.whiteToMove = !Session.whiteToMove; Session.analyze(this); Toast.makeText(this, if (Session.whiteToMove) "White to move" else "Black to move", Toast.LENGTH_SHORT).show() })
+                  r2.addView(btn("Overlay") {
+                      if (!Settings.canDrawOverlays(this)) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      else { startService(Intent(this, OverlayService::class.java)); moveTaskToBack(true) } })
+                  root.addView(r1); root.addView(r2); setContentView(root)
+              }
+              private fun fix(sq: Int) {
+                  val opts = arrayOf(".", "K", "Q", "R", "B", "N", "P", "k", "q", "r", "b", "n", "p")
+                  AlertDialog.Builder(this).setTitle("Correct square").setItems(opts) { _, i -> Session.cells[sq] = opts[i][0]; Session.lines = emptyList(); Session.changed(); Session.analyze(this) }.show()
+              }
+          }
+          CV_EOF
+          mkdir -p $(dirname app/src/main/java/com/chessvision/OverlayService.kt)
+          cat > app/src/main/java/com/chessvision/OverlayService.kt <<'CV_EOF'
+          package com.chessvision
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.*
+          import android.view.*
+          import android.widget.*
+
+          class OverlayService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var root: LinearLayout
+              private lateinit var lp: WindowManager.LayoutParams
+              private lateinit var info: TextView
+              private val ls: () -> Unit = { info.text = Session.report() }
+              override fun onBind(i: Intent?) = null
+
+              override fun onCreate() {
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val d = resources.displayMetrics.density
+                  lp = WindowManager.LayoutParams((300 * d).toInt(), WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; x = 20; y = 200 }
+                  root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xB3101418.toInt()) }
+                  fun tv(t: String, f: () -> Unit) = TextView(this).apply { text = t; textSize = 18f; setTextColor(Color.WHITE); setPadding(24, 8, 24, 8); setOnClickListener { f() } }
+                  val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val head = LinearLayout(this)
+                  val title = TextView(this).apply { text = "♞ ChessVision"; setTextColor(Color.WHITE); setPadding(16, 8, 8, 8) }
+                  var dx = 0f; var dy = 0f; var sx = 0; var sy = 0   // drag by title
+                  title.setOnTouchListener { _, e -> when (e.action) {
+                      MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = lp.x; sy = lp.y }
+                      MotionEvent.ACTION_MOVE -> { lp.x = sx + (e.rawX - dx).toInt(); lp.y = sy + (e.rawY - dy).toInt(); wm.updateViewLayout(root, lp) } }; true }
+                  head.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+                  head.addView(tv("⟳") { Session.analyze(this) })
+                  head.addView(tv("–") { body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE; if (body.visibility == View.GONE) lp.width = (160 * d).toInt() else lp.width = (300 * d).toInt(); wm.updateViewLayout(root, lp) })
+                  head.addView(tv("✕") { stopSelf() })
+                  info = TextView(this).apply { textSize = 11f; typeface = Typeface.MONOSPACE; setTextColor(Color.WHITE); setPadding(12, 8, 12, 8); text = Session.report()
+                      setOnClickListener { Session.showPv = if (Session.showPv >= 2) -1 else Session.showPv + 1; Session.changed() } }
+                  val grip = TextView(this).apply { text = "◢"; gravity = Gravity.END; setTextColor(Color.WHITE); setPadding(8, 0, 24, 8)
+                      var w0 = 0; var x0 = 0f
+                      setOnTouchListener { _, e -> when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { w0 = lp.width; x0 = e.rawX }
+                          MotionEvent.ACTION_MOVE -> { lp.width = (w0 + (e.rawX - x0)).toInt().coerceIn((180 * d).toInt(), resources.displayMetrics.widthPixels); wm.updateViewLayout(root, lp) } }; true } }
+                  body.addView(BoardView(this)); body.addView(info); body.addView(grip)
+                  root.addView(head); root.addView(body)
+                  wm.addView(root, lp); Session.listeners.add(ls)
+              }
+              override fun onDestroy() { Session.listeners.remove(ls); wm.removeView(root) }
+          }
+          CV_EOF
+          mkdir -p $(dirname app/src/main/java/com/chessvision/Recognizer.kt)
+          cat > app/src/main/java/com/chessvision/Recognizer.kt <<'CV_EOF'
+          package com.chessvision
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import java.io.*
+          import kotlin.math.abs
+
+          /**
+           * Template-matching recognizer. Calibrate once with a screenshot of the STARTING position
+           * from the same app/theme; it learns a silhouette+brightness template for each of the 12 pieces,
+           * independent of square colour/highlights. Works best on a screenshot cropped to the board.
+           */
+          object Recognizer {
+              private const val N = 20
+              var templates = mapOf<Char, FloatArray>()
+              private val START = "rnbqkbnrpppppppp................................PPPPPPPPRNBQKBNR".toCharArray()
+              fun idx(i: Int, flipped: Boolean) = if (flipped) 63 - i else i
+
+              fun load(ctx: Context) { try { ObjectInputStream(File(ctx.filesDir, "tpl").inputStream()).use { @Suppress("UNCHECKED_CAST") (templates = it.readObject() as Map<Char, FloatArray>) } } catch (_: Exception) {} }
+
+              private fun desc(sq: Bitmap): FloatArray {
+                  val b = Bitmap.createScaledBitmap(sq, N, N, true); val px = IntArray(N * N); b.getPixels(px, 0, N, 0, 0, N, N)
+                  val l = FloatArray(N * N) { 0.299f * Color.red(px[it]) + 0.587f * Color.green(px[it]) + 0.114f * Color.blue(px[it]) }
+                  val bg = listOf(0, N - 1, N * (N - 1), N * N - 1).map { l[it] }.sorted().let { (it[1] + it[2]) / 2 }
+                  return FloatArray(N * N) { if (abs(l[it] - bg) > 25) l[it] / 255f else -1f }
+              }
+              private fun squares(b: Bitmap): List<FloatArray> {
+                  val s = Bitmap.createScaledBitmap(b, 640, 640, true)
+                  return (0 until 64).map { desc(Bitmap.createBitmap(s, (it % 8) * 80, (it / 8) * 80, 80, 80)) }
+              }
+              fun learn(ctx: Context, b: Bitmap, flipped: Boolean) {
+                  val d = squares(b); val sum = HashMap<Char, FloatArray>(); val cnt = HashMap<Char, Int>()
+                  for (i in 0 until 64) { val ch = START[idx(i, flipped)]; if (ch == '.') continue
+                      val a = sum.getOrPut(ch) { FloatArray(N * N) }; for (k in a.indices) a[k] += d[i][k]; cnt[ch] = (cnt[ch] ?: 0) + 1 }
+                  templates = sum.mapValues { (c, a) -> FloatArray(a.size) { a[it] / cnt[c]!! } }
+                  ObjectOutputStream(File(ctx.filesDir, "tpl").outputStream()).use { it.writeObject(HashMap(templates)) }
+              }
+              fun recognize(b: Bitmap, flipped: Boolean): CharArray {
+                  val out = CharArray(64) { '.' }; if (templates.isEmpty()) return out
+                  squares(b).forEachIndexed { i, d ->
+                      if (d.count { it >= 0 } < 0.07f * d.size) return@forEachIndexed
+                      out[idx(i, flipped)] = templates.minByOrNull { (_, t) -> var s = 0f; for (k in t.indices) s += abs(t[k] - d[k]); s }!!.key
+                  }
+                  return out
+              }
+          }
+          CV_EOF
+          mkdir -p $(dirname app/src/main/java/com/chessvision/Session.kt)
+          cat > app/src/main/java/com/chessvision/Session.kt <<'CV_EOF'
+          package com.chessvision
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.os.Handler
+          import android.os.Looper
+          import android.widget.Toast
+          import com.github.bhlangonijr.chesslib.*
+          import com.github.bhlangonijr.chesslib.move.Move
+          import com.github.bhlangonijr.chesslib.move.MoveList
+
+          object Session {
+              var bmp: Bitmap? = null
+              var flipped = false            // screenshot shows black at the bottom
+              var whiteToMove = true
+              var cells = CharArray(64) { '.' }   // index 0 = a8 ... 63 = h1, FEN piece letters
+              var lines = listOf<Engine.Line>()
+              var showPv = -1                // which variation to draw fully (-1 = only best-move arrows)
+              var engine: Engine? = null
+              val listeners = mutableListOf<() -> Unit>()
+              private val h = Handler(Looper.getMainLooper())
+              fun changed() { h.post { listeners.toList().forEach { it() } } }
+
+              fun fen(): String {
+                  val sb = StringBuilder()
+                  for (r in 0 until 8) { var e = 0
+                      for (c in 0 until 8) { val ch = cells[r * 8 + c]; if (ch == '.') e++ else { if (e > 0) sb.append(e); e = 0; sb.append(ch) } }
+                      if (e > 0) sb.append(e); if (r < 7) sb.append('/') }
+                  var cs = ""
+                  if (cells[60] == 'K') { if (cells[63] == 'R') cs += "K"; if (cells[56] == 'R') cs += "Q" }
+                  if (cells[4] == 'k') { if (cells[7] == 'r') cs += "k"; if (cells[0] == 'r') cs += "q" }
+                  return "$sb ${if (whiteToMove) "w" else "b"} ${cs.ifEmpty { "-" }} - 0 1"
+              }
+              fun analyze(ctx: Context) {
+                  try {
+                      val e = engine ?: Engine(ctx.applicationContext).also { engine = it }
+                      e.analyze(fen(), 20) { lines = it; changed() }
+                  } catch (x: Exception) {
+                      Toast.makeText(ctx, "Stockfish missing: put libstockfish.so in app/src/main/jniLibs/arm64-v8a", Toast.LENGTH_LONG).show()
+                  }
+              }
+              fun san(fen: String, pv: List<String>): List<String> = try {
+                  val b = Board(); b.loadFromFen(fen); val ml = MoveList(fen)
+                  for (u in pv) { val m: Move = b.legalMoves().first { it.toString().lowercase() == u || it.toString().lowercase().take(4) == u.take(4) }; ml.add(m); b.doMove(m) }
+                  ml.toSanArray().toList()
+              } catch (x: Exception) { pv }
+              fun ev(l: Engine.Line) = l.mate?.let { "#$it" } ?: "%+.2f".format((l.cp ?: 0) / 100.0)
+              fun report(): String {
+                  if (lines.isEmpty()) return "Import a board, then Analyze."
+                  val f = fen()
+                  return lines.mapIndexed { i, l -> val s = san(f, l.pv.take(10))
+                      "${i + 1}. ${s.firstOrNull() ?: "-"}   ${ev(l)}   depth ${l.depth}\n    ${s.joinToString(" ")}" }.joinToString("\n")
+              }
+          }
+          CV_EOF
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'CV_EOF'
+          plugins{id("com.android.application") version "8.5.2" apply false
+          id("org.jetbrains.kotlin.android") version "1.9.24" apply false}
+          CV_EOF
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'CV_EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          CV_EOF
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'CV_EOF'
+          pluginManagement{repositories{google();mavenCentral();gradlePluginPortal()}}
+          dependencyResolutionManagement{repositories{google();mavenCentral()}}
+          rootProject.name="ChessVision"
+          include(":app")
+          CV_EOF
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: "8.7"}
+      - name: Get Stockfish
+        run: |
+          curl -L -o sf.tar https://github.com/official-stockfish/Stockfish/releases/download/sf_17/stockfish-android-armv8.tar
+          tar -xf sf.tar
+          cp "$(find . -name 'stockfish-android-armv8' -type f | head -1)" app/src/main/jniLibs/arm64-v8a/libstockfish.so
+      - name: Build
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChessVision-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
